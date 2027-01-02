@@ -108,7 +108,12 @@ void Wallet::UpgradeCoins()
     // so outputs missed during record loading can be recovered. Rewinding only
     // requires scan capability; output spend keys are derived only for signing.
     for (const auto& entry : m_pWallet->mapWallet) {
-        RewindOutputs(*entry.second.tx);
+        try {
+            RewindOutputs(*entry.second.tx);
+        } catch (const std::runtime_error& e) {
+            // The wallet can be unlocked without this, and the next unlock tries again.
+            m_pWallet->WalletLogPrintf("%s: %s\n", __func__, e.what());
+        }
     }
 }
 
@@ -154,8 +159,12 @@ bool Wallet::RewindOutput(const mw::Output& output)
         return false;
     }
 
-    const bool owned = coin.IsMine();
-    return SaveCoin(coin) && owned;
+    if (!SaveCoin(coin)) {
+        // Like for transactions, stop instead of going on without the coin.
+        // Otherwise it would be missing until a rescan.
+        throw std::runtime_error("DB error adding MWEB coin to wallet, write failed");
+    }
+    return coin.IsMine();
 }
 
 bool Wallet::SaveCoin(const mw::WalletCoin& wallet_coin)
@@ -199,6 +208,11 @@ bool Wallet::IsChange(const StealthAddress& address) const
             // Legacy wallets and their migrated descriptors retain the fixed change address.
             const auto& keychain = spk_man->GetMWEBKeychain();
             if (keychain && keychain->HasSpendPubKey() && keychain->DeriveAddress(mw::CHANGE_INDEX) == address) {
+                return true;
+            }
+            // A wallet from v0.21 can't derive addresses until it's unlocked once, and it can have keys
+            // from an older seed (sethdseed). The index that's stored with the key works for both.
+            if (keychain && !desc_spk_man && keychain->LookupAddressIndex(address) == mw::CHANGE_INDEX) {
                 return true;
             }
         }
@@ -525,6 +539,14 @@ bool Wallet::NeedsRecipientRewind(const mw::WalletCoin& coin, bool sent_by_me) c
     const bool known_external_recipient = sent_by_me && coin.HasAddress() &&
         m_pWallet->IsMine(GenericAddress{*coin.address}) == wallet::ISMINE_NO;
     return !known_external_recipient;
+}
+
+std::optional<CAmount> Wallet::GetReceivedAmount(const mw::Output& output) const
+{
+    AssertLockHeld(m_pWallet->cs_wallet);
+    mw::WalletCoin coin;
+    if (!RewindOutputReceivedByMe(output, coin)) return std::nullopt;
+    return coin.amount;
 }
 
 bool Wallet::RewindOutputReceivedByMe(const mw::Output& output, mw::WalletCoin& coin) const

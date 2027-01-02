@@ -79,8 +79,11 @@ public:
     // Rewinds and persists metadata for every MWEB output in the transaction.
     void RewindOutputs(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(m_pWallet->cs_wallet);
 
-    // Rewinds and persists output metadata. Returns true only when an owned coin was successfully saved.
+    // Rewinds and persists output metadata. Returns whether the wallet owns the output. Throws if it can't be saved.
     bool RewindOutput(const mw::Output& output) EXCLUSIVE_LOCKS_REQUIRED(m_pWallet->cs_wallet);
+
+    // Returns the amount an output pays to this wallet, if any. Nothing is saved.
+    std::optional<CAmount> GetReceivedAmount(const mw::Output& output) const EXCLUSIVE_LOCKS_REQUIRED(m_pWallet->cs_wallet);
 
     // Derives the stealth address for a given coin using the keychain the coin came from.
     bool GetStealthAddress(const mw::WalletCoin& coin, StealthAddress& address) const;

@@ -51,6 +51,7 @@
 
 #include <algorithm>
 #include <assert.h>
+#include <exception>
 #include <optional>
 
 using interfaces::FoundBlock;
@@ -187,7 +188,9 @@ static void UpdateHogExMWEBIndices(CWallet& wallet, const CBlock& block)
     }
 
     assert(hogex_wtx->tx->vout.size() == hogex_wtx->pegout_indices.size());
-    WalletBatch(wallet.GetDatabase()).WriteTx(*hogex_wtx);
+    if (!WalletBatch(wallet.GetDatabase()).WriteTx(*hogex_wtx)) {
+        throw std::runtime_error("DB error adding HogEx to wallet, write failed");
+    }
 }
 
 bool AddWallet(WalletContext& context, const std::shared_ptr<CWallet>& wallet)
@@ -613,26 +616,29 @@ bool CWallet::ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase,
                 return false;
             if (Unlock(_vMasterKey))
             {
-                int64_t nStartTime = GetTimeMillis();
-                crypter.SetKeyFromPassphrase(strNewWalletPassphrase, pMasterKey.second.vchSalt, pMasterKey.second.nDeriveIterations, pMasterKey.second.nDerivationMethod);
-                pMasterKey.second.nDeriveIterations = static_cast<unsigned int>(pMasterKey.second.nDeriveIterations * (100 / ((double)(GetTimeMillis() - nStartTime))));
-
-                nStartTime = GetTimeMillis();
-                crypter.SetKeyFromPassphrase(strNewWalletPassphrase, pMasterKey.second.vchSalt, pMasterKey.second.nDeriveIterations, pMasterKey.second.nDerivationMethod);
-                pMasterKey.second.nDeriveIterations = (pMasterKey.second.nDeriveIterations + static_cast<unsigned int>(pMasterKey.second.nDeriveIterations * 100 / ((double)(GetTimeMillis() - nStartTime)))) / 2;
-
-                if (pMasterKey.second.nDeriveIterations < 25000)
-                    pMasterKey.second.nDeriveIterations = 25000;
-
-                WalletLogPrintf("Wallet passphrase changed to an nDeriveIterations of %i\n", pMasterKey.second.nDeriveIterations);
-
-                if (!crypter.SetKeyFromPassphrase(strNewWalletPassphrase, pMasterKey.second.vchSalt, pMasterKey.second.nDeriveIterations, pMasterKey.second.nDerivationMethod))
-                    return false;
-                if (!crypter.Encrypt(_vMasterKey, pMasterKey.second.vchCryptedKey))
-                    return false;
-                WalletBatch(GetDatabase()).WriteMasterKey(pMasterKey.first, pMasterKey.second);
                 if (fWasLocked)
                     Lock();
+
+                CMasterKey new_master_key{pMasterKey.second};
+                int64_t nStartTime = GetTimeMillis();
+                crypter.SetKeyFromPassphrase(strNewWalletPassphrase, new_master_key.vchSalt, new_master_key.nDeriveIterations, new_master_key.nDerivationMethod);
+                new_master_key.nDeriveIterations = static_cast<unsigned int>(new_master_key.nDeriveIterations * (100 / ((double)(GetTimeMillis() - nStartTime))));
+
+                nStartTime = GetTimeMillis();
+                crypter.SetKeyFromPassphrase(strNewWalletPassphrase, new_master_key.vchSalt, new_master_key.nDeriveIterations, new_master_key.nDerivationMethod);
+                new_master_key.nDeriveIterations = (new_master_key.nDeriveIterations + static_cast<unsigned int>(new_master_key.nDeriveIterations * 100 / ((double)(GetTimeMillis() - nStartTime)))) / 2;
+
+                if (new_master_key.nDeriveIterations < 25000)
+                    new_master_key.nDeriveIterations = 25000;
+
+                if (!crypter.SetKeyFromPassphrase(strNewWalletPassphrase, new_master_key.vchSalt, new_master_key.nDeriveIterations, new_master_key.nDerivationMethod))
+                    return false;
+                if (!crypter.Encrypt(_vMasterKey, new_master_key.vchCryptedKey))
+                    return false;
+                if (!WalletBatch(GetDatabase()).WriteMasterKey(pMasterKey.first, new_master_key))
+                    return false;
+                WalletLogPrintf("Wallet passphrase changed to an nDeriveIterations of %i\n", new_master_key.nDeriveIterations);
+                pMasterKey.second = std::move(new_master_key);
                 return true;
             }
         }
@@ -914,16 +920,23 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
     if (!crypter.Encrypt(_vMasterKey, kMasterKey.vchCryptedKey))
         return false;
 
+    std::exception_ptr error;
     {
         LOCK(cs_wallet);
-        mapMasterKeys[++nMasterKeyMaxID] = kMasterKey;
         WalletBatch* encrypted_batch = new WalletBatch(GetDatabase());
         if (!encrypted_batch->TxnBegin()) {
             delete encrypted_batch;
             encrypted_batch = nullptr;
             return false;
         }
-        encrypted_batch->WriteMasterKey(nMasterKeyMaxID, kMasterKey);
+        if (!encrypted_batch->WriteMasterKey(nMasterKeyMaxID + 1, kMasterKey)) {
+            // Nothing has changed in memory yet, so the wallet just stays unencrypted.
+            encrypted_batch->TxnAbort();
+            delete encrypted_batch;
+            encrypted_batch = nullptr;
+            return false;
+        }
+        mapMasterKeys[++nMasterKeyMaxID] = kMasterKey;
 
         for (const auto& spk_man_pair : m_spk_managers) {
             auto spk_man = spk_man_pair.second.get();
@@ -938,9 +951,7 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
         }
 
         // Encryption was introduced in version 0.4.0
-        SetMinVersion(FEATURE_WALLETCRYPT, encrypted_batch);
-
-        if (!encrypted_batch->TxnCommit()) {
+        if (!SetMinVersion(FEATURE_WALLETCRYPT, encrypted_batch) || !encrypted_batch->TxnCommit()) {
             delete encrypted_batch;
             encrypted_batch = nullptr;
             // We now have keys encrypted in memory, but not on disk...
@@ -952,11 +963,16 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
         encrypted_batch = nullptr;
 
         Lock();
-        Unlock(strWalletPassphrase);
+        try {
+            Unlock(strWalletPassphrase);
 
-        // If we are using descriptors, make new descriptors with a new seed
-        if (IsWalletFlagSet(WALLET_FLAG_DESCRIPTORS) && !IsWalletFlagSet(WALLET_FLAG_BLANK_WALLET)) {
-           SetupDescriptorScriptPubKeyMans();
+            // If we are using descriptors, make new descriptors with a new seed
+            if (IsWalletFlagSet(WALLET_FLAG_DESCRIPTORS) && !IsWalletFlagSet(WALLET_FLAG_BLANK_WALLET)) {
+                SetupDescriptorScriptPubKeyMans();
+            }
+        } catch (...) {
+            // The wallet is encrypted already, so it still has to be locked and rewritten.
+            error = std::current_exception();
         }
         // MWEB: We don't have support for replacing HD seed due to complications from MWEB key management.
         // So for now, we don't generate a new seed.
@@ -982,6 +998,7 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
     }
     NotifyStatusChanged(this);
 
+    if (error) std::rethrow_exception(error);
     return true;
 }
 
@@ -1851,9 +1868,10 @@ void CWallet::SyncMWEBBlock(const CBlock& block, const uint256& block_hash, int 
                 /*fFlushOnClose=*/false,
                 rescanning_old_block
             );
-            if (partial_spend != nullptr) {
-                MarkInputsDirty(partial_spend->tx, partial_spend->mweb_wtx_info);
+            if (partial_spend == nullptr) {
+                throw std::runtime_error("DB error adding MWEB spend to wallet, write failed");
             }
+            MarkInputsDirty(partial_spend->tx, partial_spend->mweb_wtx_info);
         }
 
         std::sort(losing_txids.begin(), losing_txids.end());
@@ -3894,6 +3912,13 @@ std::shared_ptr<CWallet> CWallet::Create(WalletContext& context, const std::stri
         }
     }
 
+    // Wallets from before MWEB are only upgraded if upgradewallet is called. Without it, they miss MWEB coins,
+    // for example if an old backup was restored.
+    const LegacyScriptPubKeyMan* legacy_spk_man = walletInstance->GetLegacyScriptPubKeyMan();
+    if (legacy_spk_man && legacy_spk_man->IsHDEnabled() && !WITH_LOCK(walletInstance->cs_wallet, return walletInstance->CanSupportFeature(FEATURE_MWEB))) {
+        warnings.push_back(strprintf(_("%s is too old for MWEB, so its balance doesn't include any MWEB coins. To find them, use the upgradewallet RPC and then the rescanblockchain RPC."), walletFile));
+    }
+
     if (!args.GetArg("-addresstype", "").empty()) {
         std::optional<OutputType> parsed = ParseOutputType(args.GetArg("-addresstype", ""));
         if (!parsed) {
@@ -4508,7 +4533,8 @@ void CWallet::SetupDescriptorScriptPubKeyMans(const CExtKey& master_key, const s
                         if (!desc_spk_man) continue;
                         LOCK(desc_spk_man->cs_desc_man);
                         const auto& desc_type = desc_spk_man->GetWalletDescriptor().descriptor->GetOutputType();
-                        if (desc_type && *desc_type == OutputType::MWEB && desc_spk_man->IsMWEBInternal() == internal) {
+                        const bool is_range = desc_spk_man->GetWalletDescriptor().descriptor->IsRange(); // A single address can't give out new ones
+                        if (desc_type && *desc_type == OutputType::MWEB && is_range && desc_spk_man->IsMWEBInternal() == internal) {
                             existing_mweb_id = id;
                             break;
                         }
@@ -4693,27 +4719,36 @@ ScriptPubKeyMan* CWallet::AddWalletDescriptor(WalletDescriptor& desc, const Flat
 
     desc.mweb_internal = desc.descriptor->GetOutputType() == OutputType::MWEB && internal;
     auto spk_man = GetDescriptorScriptPubKeyMan(desc);
+    std::unique_ptr<DescriptorScriptPubKeyMan> new_spk_man;
+    WalletBatch batch(GetDatabase());
     if (spk_man) {
         WalletLogPrintf("Update existing descriptor: %s\n", desc.descriptor->ToString());
         spk_man->UpdateWalletDescriptor(desc);
     } else {
-        auto new_spk_man = std::unique_ptr<DescriptorScriptPubKeyMan>(new DescriptorScriptPubKeyMan(*this, desc));
+        new_spk_man = std::unique_ptr<DescriptorScriptPubKeyMan>(new DescriptorScriptPubKeyMan(*this, desc));
         spk_man = new_spk_man.get();
 
-        // Save the descriptor to memory
-        m_spk_managers[new_spk_man->GetID()] = std::move(new_spk_man);
+        // Save the descriptor and its keys together. A wallet that has keys without their descriptor can't be loaded.
+        if (!batch.TxnBegin()) throw std::runtime_error(std::string(__func__) + ": cannot start db transaction");
     }
 
     // Add the private keys to the descriptor
     for (const auto& entry : signing_provider.keys) {
         const CKey& key = entry.second;
-        spk_man->AddDescriptorKey(key, key.GetPubKey());
+        spk_man->AddDescriptorKey(batch, key, key.GetPubKey());
     }
 
     // Top up key pool, the manager will generate new scriptPubKeys internally
-    if (!spk_man->TopUp()) {
+    if (!spk_man->TopUpWithDB(batch)) {
         WalletLogPrintf("Could not top up scriptPubKeys\n");
         return nullptr;
+    }
+
+    if (new_spk_man) {
+        if (!batch.TxnCommit()) throw std::runtime_error(std::string(__func__) + ": error committing db transaction");
+
+        // Save the descriptor to memory
+        m_spk_managers[new_spk_man->GetID()] = std::move(new_spk_man);
     }
 
     // Apply the label if necessary
@@ -4858,7 +4893,7 @@ bool CWallet::ApplyMigrationData(MigrationData& data, bilingual_str& error)
             error = _("Error: Duplicate descriptors created during migration. Your wallet may be corrupted.");
             return false;
         }
-        desc_spkm->WriteDescriptor(); // Throws if this fails. TopUp() ignores it, and then the keys would be lost.
+        desc_spkm->WriteDescriptor(); // Throws if this fails. Without the descriptor the keys would be lost.
         m_spk_managers[desc_spkm->GetID()] = std::move(desc_spkm);
     }
 
@@ -5105,7 +5140,9 @@ bool DoMigration(CWallet& wallet, WalletContext& context, bilingual_str& error, 
 
                 // Add to the wallet
                 WalletDescriptor w_desc(std::move(desc), creation_time, 0, 0, 0);
-                data->watchonly_wallet->AddWalletDescriptor(w_desc, keys, "", false);
+                if (!data->watchonly_wallet->AddWalletDescriptor(w_desc, keys, "", false)) {
+                    throw std::runtime_error("Could not add a descriptor to the watchonly wallet");
+                }
             }
 
             // Add the wallet to settings
@@ -5136,7 +5173,9 @@ bool DoMigration(CWallet& wallet, WalletContext& context, bilingual_str& error, 
 
                 // Add to the wallet
                 WalletDescriptor w_desc(std::move(desc), creation_time, 0, 0, 0);
-                data->solvable_wallet->AddWalletDescriptor(w_desc, keys, "", false);
+                if (!data->solvable_wallet->AddWalletDescriptor(w_desc, keys, "", false)) {
+                    throw std::runtime_error("Could not add a descriptor to the solvables wallet");
+                }
             }
 
             // Add the wallet to settings

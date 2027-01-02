@@ -3,17 +3,23 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <chainparams.h>
+#include <dbwrapper.h>
 #include <index/coinstatsindex.h>
 #include <interfaces/chain.h>
 #include <kernel/coinstats.h>
+#include <node/chainstate.h>
+#include <scheduler.h>
 #include <test/util/setup_common.h>
 #include <test/util/validation.h>
 #include <util/time.h>
 #include <validation.h>
+#include <validationinterface.h>
 
 #include <boost/test/unit_test.hpp>
 
 #include <chrono>
+#include <future>
+#include <thread>
 
 BOOST_AUTO_TEST_SUITE(coinstatsindex_tests)
 
@@ -82,6 +88,34 @@ BOOST_FIXTURE_TEST_CASE(coinstatsindex_initial_sync, TestChain100Setup)
     // Rest of shutdown sequence and destructors happen in ~TestingSetup()
 }
 
+// An index that was started with an empty chain can be asked before it has seen the genesis block.
+BOOST_FIXTURE_TEST_CASE(coinstatsindex_empty_chain, ChainTestingSetup)
+{
+    node::ChainstateLoadOptions options;
+    options.mempool = Assert(m_node.mempool.get());
+    options.block_tree_db_in_memory = true;
+    options.coins_db_in_memory = true;
+    BOOST_REQUIRE(std::get<0>(LoadChainstate(*Assert(m_node.chainman), m_cache_sizes, options)) == node::ChainstateLoadStatus::SUCCESS);
+
+    CoinStatsIndex index{interfaces::MakeChain(m_node), 1 << 20, true};
+    BOOST_REQUIRE(index.Start());
+
+    // Keep the scheduler busy while the genesis block is connected and the index is asked.
+    std::promise<void> release;
+    m_node.scheduler->scheduleFromNow([released = release.get_future().share()] { released.wait(); }, 0ms);
+    BlockValidationState state;
+    BOOST_REQUIRE(m_node.chainman->ActiveChainstate().ActivateBestChain(state));
+    std::thread releaser([&release] {
+        UninterruptibleSleep(200ms);
+        release.set_value();
+    });
+    BOOST_CHECK(index.BlockUntilSyncedToCurrentChain());
+    releaser.join();
+
+    BOOST_CHECK(index.LookUpStats(*WITH_LOCK(::cs_main, return m_node.chainman->ActiveChain().Genesis())));
+    index.Stop();
+}
+
 // Test shutdown between BlockConnected and ChainStateFlushed notifications,
 // make sure index is not corrupted and is able to reload.
 BOOST_FIXTURE_TEST_CASE(coinstatsindex_unclean_shutdown, TestChain100Setup)
@@ -120,6 +154,51 @@ BOOST_FIXTURE_TEST_CASE(coinstatsindex_unclean_shutdown, TestChain100Setup)
         BOOST_REQUIRE(index.Start());
         index.Stop();
     }
+}
+
+// Test that the index does not commit ahead of the chainstate's last
+// flushed block. If it did, a subsequent unclean shutdown would corrupt
+// the index, because during reverting it would require blocks that were
+// never flushed to disk.
+BOOST_FIXTURE_TEST_CASE(coinstatsindex_no_commit_ahead_of_flush, TestChain100Setup)
+{
+    Chainstate& chainstate = Assert(m_node.chainman)->ActiveChainstate();
+    auto sync_index = [&](bool do_flush, int expected_sync_height, int expected_commit_height) {
+        {
+            CoinStatsIndex index{interfaces::MakeChain(m_node), 1 << 20};
+            BOOST_REQUIRE(index.Start());
+            IndexWaitSynced(index);
+            if (do_flush) {
+                chainstate.ForceFlushStateToDisk();
+                SyncWithValidationInterfaceQueue();
+            }
+            BOOST_CHECK_EQUAL(index.GetSummary().best_block_height, expected_sync_height);
+            index.Stop();
+        }
+        // Read the index's best block that was actually committed.
+        CDBWrapper db{gArgs.GetDataDirNet() / "indexes" / "coinstats" / "db", 1 << 20};
+        CBlockLocator locator;
+        int commit_height{0};
+        if (db.Read(uint8_t{'B'}, locator)) {
+            commit_height = WITH_LOCK(::cs_main, return chainstate.m_blockman.LookupBlockIndex(locator.vHave.at(0))->nHeight);
+        }
+        BOOST_CHECK_EQUAL(commit_height, expected_commit_height);
+    };
+
+    // Part 1: Sync, then "crash" (stop without flushing). Models a node that
+    // started up, had its index catch up, but never flushed before going down.
+    sync_index(false, 100, 0);
+
+    // Part 2: Restart cleanly. Sync, force a chainstate flush, and drain the
+    // validation queue so the index's ChainStateFlushed callback runs.
+    sync_index(true, 100, 100);
+
+    // Part 3: Connect a new block on the chain without flushing. For a real
+    // node this would happen in parallel with the sync. Here we do it before
+    // the sync to make the race state deterministic.
+    CreateAndProcessBlock({}, CScript() << OP_TRUE);
+    SyncWithValidationInterfaceQueue();
+    sync_index(false, 101, 100);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
