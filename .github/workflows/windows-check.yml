@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: windows-check-3
+  group: windows-check-4
   cancel-in-progress: true
 jobs:
   build:

@@ -95,11 +95,13 @@ def repairs():
 OLD = {"0.15.1": "eae66242ef66ee22f403ade0c2795ff74f6654bf3fc546e99bde2e6e4c9e148f", "0.16.3": "1958608b52056d0489451cdba4f631b3010419ea85edc9271a9efe4341870b4d", "0.17.1": "8060e9bface9bbdc22c74a2687b211c8b4e32fe03c0e6c537c12de0ff6f0813b",
        "0.18.1": "9ff1f552f8ed3f058a56332defa7c61cfb345848428d7b419182096eca2ac99a", "0.21.2.2": "df4e4a2d3de2c4990274e9a8cd51adfe95b748014a60188877d5342929e462f3", "0.21.5.8": "78593091ef3545a2f06335d5f9ac5137a59e258d17e978951db693083b294109"}
 def old():
-    import hashlib, io, urllib.request, zipfile
+    import hashlib, zipfile
     top = os.path.abspath("releases")
     for v, h in OLD.items():
-        data = urllib.request.urlopen(f"https://download.litecoin.org/litecoin-{v}/win/litecoin-{v}-win64.zip", timeout=300).read(); assert hashlib.sha256(data).hexdigest() == h, v; b = os.path.join(top, "v" + v, "bin"); os.makedirs(b)
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
+        name = f"litecoin-{v}-win64.zip"; subprocess.run(["curl", "-sSf", "--retry", "3", "--output", name, f"https://download.litecoin.org/litecoin-{v}/win/{name}"], check=True)  # with curl, like test/get_previous_releases.py
+        with open(name, "rb") as f: assert hashlib.sha256(f.read()).hexdigest() == h, v
+        b = os.path.join(top, "v" + v, "bin"); os.makedirs(b)
+        with zipfile.ZipFile(name) as z:
             for n in z.namelist():
                 f = n.split("/")[-1]
                 if "/bin/" in n and f.endswith(".exe") and "test" not in f:
