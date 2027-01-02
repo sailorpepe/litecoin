@@ -351,6 +351,48 @@ def busy(runs, blocks=40):
         say("RESULT busy: " + ", ".join(f"{k}: old data lost in {v} of {runs} runs" for k, v in lost.items())); return sum(lost.values())
     finally: a.p and a.stop(); shutil.rmtree(a.dir, ignore_errors=True); shutil.rmtree(top, ignore_errors=True)
 
+# A program that reads the whole file like a backup or a checksum tool, closes it and waits. argv: file, pause in ms, file to count in
+READER = r"""
+import ctypes, os, sys, time
+p, pause, count = sys.argv[1], int(sys.argv[2]) / 1000, sys.argv[3]; n = 0
+if os.name == "nt":
+    from ctypes import wintypes as w
+    k = ctypes.WinDLL("kernel32", use_last_error=True); k.CreateFileW.restype = w.HANDLE; k.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]; k.CloseHandle.argtypes = [w.HANDLE]
+    k.ReadFile.argtypes = [w.HANDLE, w.LPVOID, w.DWORD, w.LPVOID, w.LPVOID]; none = w.HANDLE(-1).value; buf = ctypes.create_string_buffer(1 << 20); got = w.DWORD()
+    while True:
+        h = k.CreateFileW(p, 0x80000000, 1, None, 3, 0x80, None)  # GENERIC_READ, FILE_SHARE_READ: what .NET's File.OpenRead does
+        if h != none:
+            while k.ReadFile(h, buf, 1 << 20, ctypes.byref(got), None) and got.value: pass
+            k.CloseHandle(h); n += 1
+            with open(count, "w") as f: f.write(str(n))
+        time.sleep(pause)
+while True:
+    os.chmod(p, 0o400); open(p, "rb").read(); os.chmod(p, 0o600); n += 1
+    with open(count, "w") as f: f.write(str(n))
+    time.sleep(pause)
+"""
+def reader(pauses, runs, blocks=150):
+    top = tempfile.mkdtemp(prefix="reader-"); keep = os.path.join(top, "keep"); a = Node(PORT); out = {}
+    try:
+        a.start(); a("createwallet", "w"); m = a("getnewaddress"); a("generatetoaddress", 431, m); a("sendtoaddress", a("getnewaddress", "", "mweb"), 5); a("generatetoaddress", 9, m); a.stop(); shutil.copytree(a.dir, keep)
+        for pause in pauses:
+            r = out[pause] = {"emptied": 0, "stopped, nothing lost": 0, "nothing happened": 0, "reads": 0, "blocks": 0}
+            for i in range(runs):
+                shutil.rmtree(a.dir); shutil.copytree(keep, a.dir); file = os.path.join(a.dir, "regtest", "blocks", "blk00000.dat"); count = os.path.join(top, "count"); a.start()
+                q = subprocess.Popen([sys.executable, "-c", READER, file, str(pause), count]); mined = 0; stopped = False
+                try:
+                    for _ in range(blocks): a("generatetoaddress", 1, m, t=20); mined += 1
+                except Err: stopped = True
+                finally: q.kill(); q.wait(); WIN or os.chmod(file, 0o600)
+                a.stop()
+                with open(file, "rb") as f: empty = not any(f.read(1000))
+                try: n = int(open(count).read() or 0)
+                except (OSError, ValueError): n = 0
+                r["reads"] += n; r["blocks"] += mined; r["emptied" if empty else "stopped, nothing lost" if stopped else "nothing happened"] += 1; os.path.exists(count) and os.remove(count)
+            say(f"pause {pause} ms: {r}")
+        say("RESULT reader: " + " | ".join(f"{k} ms: emptied in {v['emptied']}, stopped in {v['stopped, nothing lost']}, nothing in {v['nothing happened']} of {runs} runs" for k, v in out.items())); return 0
+    finally: a.p and a.stop(); shutil.rmtree(a.dir, ignore_errors=True); shutil.rmtree(top, ignore_errors=True)
+
 def arrive(numbers):
     disk, clean = small_disk(); b = Node(PORT + 1, "-listen=1", "-listenonion=0", f"-bind=127.0.0.1:{PORT + 2}"); a = None; wrong = 0
     def same():
@@ -384,6 +426,7 @@ if part.startswith("functional"): sys.exit(functional(*map(int, part.split()[1].
 if part.startswith("freeze"): r = [freeze() for _ in range(int(os.environ.get("TIMES", 6)))]; say(f"RESULT freeze: frozen in {sum(r)} of {len(r)} runs"); sys.exit(any(r))
 if part == "fulldisk": sys.exit(bool(fulldisk([int(x) for x in os.environ.get("SIZES", "0 1 2 3 4 5 6 7 8 9 10 11 12 14 16 24 64 " * 3).split()])))
 if part == "arrive": sys.exit(bool(arrive([int(x) for x in os.environ.get("NUMBERS", "1 3 5 7 8 9 10 11 12 13 14 15 16 18 20 22").split()])))
+if part.startswith("reader"): sys.exit(reader([int(x) for x in part.split()[1:]], int(os.environ.get("TIMES", 20))))
 if part == "busy": sys.exit(bool(busy(int(os.environ.get("TIMES", 12)))))
 if part == "oldtype": sys.exit(bool(oldtype([int(x) for x in os.environ.get("SIZES", "0 4 8 16 32 64 128 256 0 4 8 16").split()])))
 if part == "proofs": sys.exit(bool(proofs(int(os.environ.get("TIMES", 200)))))

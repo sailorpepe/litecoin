@@ -1,5 +1,5 @@
-# The unit tests of the app on a real Windows computer: where exactly does the test program crash, and which checks fail with a real window?
-name: windows-apptests
+# What happens to Litecoin's block file on Windows when another program reads it normally, with pauses?
+name: windows-reader
 on:
   push:
     branches: [windows-check]
@@ -7,18 +7,23 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: windows-apptests-2
+  group: windows-reader-1
   cancel-in-progress: true
 jobs:
   test:
-    name: the app's tests (${{ matrix.version }})
+    name: ${{ matrix.part }} (${{ matrix.version }})
     runs-on: windows-2022
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        version: [before, after]
+        include:
+          - { part: reader 0, version: before, times: 150 }
+          - { part: reader 50, version: before, times: 150 }
+          - { part: reader 1000, version: before, times: 40 }
+          - { part: reader 0, version: after, times: 150 }
     env:
+      TIMES: ${{ matrix.times }}
       PYTHONUTF8: 1
     steps:
       - name: The checks
@@ -27,19 +32,19 @@ jobs:
           path: helpers
           sparse-checkout: windows-check
           persist-credentials: false
-      - name: Programs from the last round
+      - name: Programs from an earlier round
         uses: actions/download-artifact@v8
         with:
-          name: apptests-${{ matrix.version }}
-          run-id: 53280458636
+          name: programs-${{ matrix.version }}
+          run-id: 53281805365
           github-token: ${{ github.token }}
       - name: Python
         uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: The app's tests
+      - name: ${{ matrix.part }}
         continue-on-error: true  # the result is in the log, so GitHub doesn't send a mail about every check that finds something
         env:
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
-        run: python helpers/windows-check/run.py apptests
+        run: python helpers/windows-check/run.py "${{ matrix.part }}"
