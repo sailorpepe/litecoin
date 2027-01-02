@@ -6,6 +6,7 @@ functional N/M  part N of M of the functional tests
 repairs         four functional tests with small repairs (the files in the folder tests), and warnings count as failures again
 old             the functional tests that need old versions, with the official Windows programs from download.litecoin.org
 app             the tests of the app, and a normal start of the app with a wallet
+apptests        the unit tests of the app: where do they crash with Qt's "minimal" platform, and do they pass with a real window?
 freeze          six wallets in one Litecoin send MWEB payments at the same time. Does it stop answering?
 fulldisk        a wallet gets a passphrase while its disk has only a few KB left. Are all private keys still there?
 oldtype         the disk gets full while a wallet of the old type (Berkeley DB) makes new addresses. Is the wallet still fine after a stop, after unloading it, and is a backup complete?
@@ -148,6 +149,23 @@ def app():
         n.start(); n("loadwallet", "w") if "w" not in n("listwallets") else None; b = n("getbalance"); e = n.stop(); say("the app again: balance", b, "| closed:", e); bad += a != b or e != 0
     finally: n.p and n.stop(); shutil.rmtree(n.dir, ignore_errors=True)
     say("RESULT app:", "fine" if not bad else "PROBLEMS"); return bad
+
+def apptests():
+    import bisect, glob
+    t = os.path.join(folder, "qt", "test", "test_litecoin-qt" + EXE); bad = 0
+    def names(text):  # puts the names of the functions behind the addresses, like test_litecoin_qt+0x1234
+        with open("names.txt", encoding="utf8", errors="replace") as f: rows = [(int(x.split(" ", 2)[0], 16), x.rstrip().split(" ", 2)[2]) for x in f]
+        with open("base.txt") as f: base = int(f.read().split()[1], 16)
+        at = [r[0] for r in rows]
+        def name(m): i = bisect.bisect_right(at, base + int(m.group(1), 16)) - 1; return f"{m.group(0)} = {rows[i][1][:150]}"
+        return re.sub(r"test_litecoin_qt\+0x([0-9a-f]+)", name, text.replace("`", ""))
+    for platform in ("minimal", "windows", "offscreen"):
+        d = tempfile.mkdtemp(prefix="apptests-"); p = subprocess.run([t], capture_output=True, text=True, errors="replace", timeout=900, env={**os.environ, "QT_QPA_PLATFORM": platform, "APPDATA": d}); o = p.stdout + p.stderr
+        say(f"platform {platform}: exit {p.returncode}{' = crash' if p.returncode > 1 << 31 or p.returncode < 0 else ''}, {len(re.findall('^PASS', o, re.M))} passed, {len(re.findall('^FAIL', o, re.M))} failed, classes that began: {re.findall(r'Start testing of ([A-Za-z]+)', o)}"); print("\n".join(x[:300] for x in o.splitlines() if re.match(r"^(FAIL|XPASS|Totals|QFATAL|QWARN|A crash|Function time|   Loc)", x))[-5000:], flush=True); bad += p.returncode != 0
+    cdb = glob.glob(r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe")
+    if WIN and cdb:
+        o = subprocess.run([cdb[0], "-g", "-G", "-c", ".lastevent; r; kn 45; q", t], capture_output=True, text=True, errors="replace", timeout=900, env={**os.environ, "QT_QPA_PLATFORM": "minimal"}).stdout; i = o.find("Access violation"); print(names(o[max(0, i - 200):][:9000]), flush=True)
+    say("RESULT apptests: " + ("fine" if not bad else f"{bad} of 3 platforms with problems")); return bad
 
 def freeze(secs=60, k=6):
     n = Node(PORT, "-keypool=12", "-maxtxfee=10", "-rpcthreads=14", "-rpcworkqueue=200"); ws = [f"w{i}" for i in range(k)]; end, last, paid, errors = threading.Event(), {}, {}, {}
@@ -364,4 +382,4 @@ if part == "arrive": sys.exit(bool(arrive([int(x) for x in os.environ.get("NUMBE
 if part == "busy": sys.exit(bool(busy(int(os.environ.get("TIMES", 12)))))
 if part == "oldtype": sys.exit(bool(oldtype([int(x) for x in os.environ.get("SIZES", "0 4 8 16 32 64 128 256 0 4 8 16").split()])))
 if part == "proofs": sys.exit(bool(proofs(int(os.environ.get("TIMES", 200)))))
-if part in ("repairs", "old", "app"): sys.exit(bool(globals()[part]()))
+if part in ("repairs", "old", "app", "apptests"): sys.exit(bool(globals()[part]()))
