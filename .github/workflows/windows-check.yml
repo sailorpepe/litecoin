@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: windows-check-5
+  group: windows-check-6
   cancel-in-progress: true
 jobs:
   build:
@@ -88,12 +88,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [before, after]
-        part: [old, oldtype]
         include:
-          - { version: before, ref: a7b476a2a36ecff4eb1505846f2b5dd4bee8686b }
-          - { version: after, ref: 27c4e72a70e8130bdbedd9e76889f3ca4275e0ef }
+          - { part: busy, version: before, ref: a7b476a2a36ecff4eb1505846f2b5dd4bee8686b }
+          - { part: busy, version: after, ref: 27c4e72a70e8130bdbedd9e76889f3ca4275e0ef }
+          - { part: freeze 1, version: before, ref: a7b476a2a36ecff4eb1505846f2b5dd4bee8686b }
+          - { part: freeze 2, version: before, ref: a7b476a2a36ecff4eb1505846f2b5dd4bee8686b }
+          - { part: freeze 3, version: before, ref: a7b476a2a36ecff4eb1505846f2b5dd4bee8686b }
     env:
+      TIMES: 20
       PYTHONUTF8: 1
       PYTHONWARNINGS: ignore::DeprecationWarning
     steps:

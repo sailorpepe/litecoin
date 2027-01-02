@@ -9,6 +9,7 @@ app             the tests of the app, and a normal start of the app with a walle
 freeze          six wallets in one Litecoin send MWEB payments at the same time. Does it stop answering?
 fulldisk        a wallet gets a passphrase while its disk has only a few KB left. Are all private keys still there?
 oldtype         the disk gets full while a wallet of the old type (Berkeley DB) makes new addresses. Is the wallet still fine after a stop, after unloading it, and is a backup complete?
+busy            another program opens Litecoin's block file for a moment, again and again, like a virus scanner or a backup does. Are all old blocks still there?
 arrive          ten blocks with an MWEB payment each arrive while the disk of the wallet is full. Does the wallet know them all later?"""
 import base64, concurrent.futures as cf, http.client, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time
 WIN, EXE = os.name == "nt", ".exe" if os.name == "nt" else ""
@@ -28,7 +29,9 @@ class Node:
             except (Err, OSError): pass
         raise Err("Litecoin doesn't answer")
     def __call__(s, method, *params, w=None, t=120):
-        with open(os.path.join(s.dir, "regtest", ".cookie"), "rb") as f: auth = base64.b64encode(f.read()).decode()
+        try:
+            with open(os.path.join(s.dir, "regtest", ".cookie"), "rb") as f: auth = base64.b64encode(f.read()).decode()
+        except OSError: raise Err("it's closing or not there yet")
         c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=t)
         try:
             c.request("POST", f"/wallet/{w}" if w else "/", json.dumps({"method": method, "params": params[0] if len(params) == 1 and isinstance(params[0], dict) else list(params), "id": 1}), {"Authorization": "Basic " + auth, "Content-Type": "application/json"})
@@ -288,6 +291,43 @@ def oldtype(sizes, many=60):
         say("RESULT oldtype: " + ", ".join(f"{w}: {b} of {len(sizes)} wrong" for w, b in wrong.items())); return sum(wrong.values())
     finally: n.p and n.stop(); shutil.rmtree(n.dir, ignore_errors=True); clean()
 
+BUSY = """import ctypes, os, sys
+p = sys.argv[1]
+if os.name == 'nt':  # opens the file for reading and lets nobody else write to it in the meantime
+    k = ctypes.WinDLL('kernel32'); k.CreateFileW.restype = ctypes.c_void_p; k.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]; k.CloseHandle.argtypes = [ctypes.c_void_p]; none = ctypes.c_void_p(-1).value
+    while True:
+        h = k.CreateFileW(p, 0x80000000, 1, None, 3, 0x80, None)
+        if h != none: k.CloseHandle(h)
+while True: os.chmod(p, 0o400); os.chmod(p, 0o600)  # elsewhere nobody can lock a file like that, so it's read-only for a moment
+"""
+def busy(runs, blocks=40):
+    top = tempfile.mkdtemp(prefix="busy-"); keep = os.path.join(top, "keep"); a = Node(PORT); lost = {}
+    try:
+        a.start(); a("createwallet", "w"); m = a("getnewaddress"); a("generatetoaddress", 431, m); a("sendtoaddress", a("getnewaddress", "", "mweb"), 5); a("generatetoaddress", 9, m); tip = a("getblockcount"); a.stop(); shutil.copytree(a.dir, keep)
+        for name in ("blk00000.dat", "rev00000.dat"):
+            for i in range(runs):
+                shutil.rmtree(a.dir); shutil.copytree(keep, a.dir); file = os.path.join(a.dir, "regtest", "blocks", name); a.start(); mined = 0
+                try: a("loadwallet", "w")
+                except Err: pass
+                q = subprocess.Popen([sys.executable, "-c", BUSY, file])
+                try:
+                    for _ in range(blocks): a("generatetoaddress", 1, m, t=20); mined += 1
+                    says = "goes on"
+                except Err as e: says = f"stops: {str(e)[:60]}"
+                finally: q.kill(); q.wait(); WIN or os.chmod(file, 0o600)
+                a.stop()
+                with open(file, "rb") as f: empty = not any(f.read(1000))
+                try: a.start(); gone = 0; starts = "starts again"
+                except Err as e: gone, starts = tip, "DOESN'T START"
+                if starts == "starts again":
+                    for h in range(1, tip + 1):
+                        try: a("getblock", a("getblockhash", h), 3)
+                        except Err: gone += 1
+                    a.stop()
+                bad = bool(gone) or empty; lost[name] = lost.get(name, 0) + bad; say(f"{name}: after {mined} blocks {says} | {'the old data in the file is gone' if empty else 'the old data is there'}, {starts}, {gone} of the {tip} old blocks can't be read{' <-- LOST' if bad else ''}")
+        say("RESULT busy: " + ", ".join(f"{k}: old data lost in {v} of {runs} runs" for k, v in lost.items())); return sum(lost.values())
+    finally: a.p and a.stop(); shutil.rmtree(a.dir, ignore_errors=True); shutil.rmtree(top, ignore_errors=True)
+
 def arrive(numbers):
     disk, clean = small_disk(); b = Node(PORT + 1, "-listen=1", "-listenonion=0", f"-bind=127.0.0.1:{PORT + 2}"); a = None; wrong = 0
     def same():
@@ -318,9 +358,10 @@ def arrive(numbers):
 if part == "prepare": sys.exit(prepare())
 if part == "unit": sys.exit(bool(unit()))
 if part.startswith("functional"): sys.exit(functional(*map(int, part.split()[1].split("/"))))
-if part == "freeze": r = [freeze() for _ in range(int(os.environ.get("TIMES", 6)))]; say(f"RESULT freeze: frozen in {sum(r)} of {len(r)} runs"); sys.exit(any(r))
+if part.startswith("freeze"): r = [freeze() for _ in range(int(os.environ.get("TIMES", 6)))]; say(f"RESULT freeze: frozen in {sum(r)} of {len(r)} runs"); sys.exit(any(r))
 if part == "fulldisk": sys.exit(bool(fulldisk([int(x) for x in os.environ.get("SIZES", "0 1 2 3 4 5 6 7 8 9 10 11 12 14 16 24 64 " * 3).split()])))
 if part == "arrive": sys.exit(bool(arrive([int(x) for x in os.environ.get("NUMBERS", "1 3 5 7 8 9 10 11 12 13 14 15 16 18 20 22").split()])))
+if part == "busy": sys.exit(bool(busy(int(os.environ.get("TIMES", 12)))))
 if part == "oldtype": sys.exit(bool(oldtype([int(x) for x in os.environ.get("SIZES", "0 4 8 16 32 64 128 256 0 4 8 16").split()])))
 if part == "proofs": sys.exit(bool(proofs(int(os.environ.get("TIMES", 200)))))
 if part in ("repairs", "old", "app"): sys.exit(bool(globals()[part]()))
