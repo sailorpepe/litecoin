@@ -1,9 +1,11 @@
 """Checks Litecoin with its real programs: run.py PART [FOLDER WITH THE PROGRAMS]. Private test chains only, no connection to anywhere.
-prepare         test/config.ini comes from the Linux computer that built the programs, so put in the folders of this one
+prepare         puts the folders of this computer into test/config.ini, and what the functional tests need on Windows
+proofs          the unit test for the freeze, many times in a row
 unit            every group of unit tests in a process of its own, so one that hangs or crashes doesn't hide the others
 functional N/M  part N of M of the functional tests
 freeze          six wallets in one Litecoin send MWEB payments at the same time. Does it stop answering?
-fulldisk        a wallet gets a passphrase while its disk has only a few KB left. Are all private keys still there?"""
+fulldisk        a wallet gets a passphrase while its disk has only a few KB left. Are all private keys still there?
+arrive          ten blocks with an MWEB payment each arrive while the disk of the wallet is full. Does the wallet know them all later?"""
 import base64, concurrent.futures as cf, http.client, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time
 WIN, EXE = os.name == "nt", ".exe" if os.name == "nt" else ""
 part, folder = sys.argv[1], os.path.abspath(sys.argv[2] if len(sys.argv) > 2 else "src")
@@ -43,6 +45,18 @@ def prepare():
     ini, here = os.path.join("test", "config.ini"), os.getcwd(); new = {"SRCDIR=": here, "BUILDDIR=": here, "RPCAUTH=": os.path.join(here, "share", "rpcauth", "rpcauth.py")}
     with open(ini, encoding="utf8") as f: lines = f.read().splitlines()
     with open(ini, "w", encoding="utf8") as f: f.write("\n".join(next((k + v for k, v in new.items() if x.startswith(k)), x) for x in lines) + "\n")
+    # The tests need the module litecoin_scrypt, which has to be built with OpenSSL. Python can calculate the same hash.
+    import sysconfig
+    with open(os.path.join(os.environ.get("PURELIB", sysconfig.get_paths()["purelib"]), "litecoin_scrypt.py"), "w") as f: f.write("import hashlib\ndef getPoWHash(header): return hashlib.scrypt(header, salt=header, n=1024, r=1, p=1, dklen=32)\n")
+    for name, old, new in (
+            # It imports something it doesn't use and that Windows doesn't have.
+            ("mweb_pegout_all.py", "from sys import setdlopenflags\n", ""),
+            # The same folder, but once with / and once with \\.
+            ("wallet_migration.py", 'assert_equal(os.path.dirname(info["backup_path"]), wallet_path)', 'assert_equal(os.path.normpath(os.path.dirname(info["backup_path"])), wallet_path)'),
+            # With programs that were built on Linux, Windows has no error there. Bitcoin Core also skips it (bitcoin/bitcoin PR 31410).
+            ("wallet_multiwallet.py", "assert_debug_log(expected_msgs=['Error scanning'])", "assert_debug_log(expected_msgs=[])")):
+        file = os.path.join("test", "functional", name); x = open(file, encoding="utf8").read(); assert x.count(old) == 1, name
+        with open(file, "w", encoding="utf8", newline="\n") as f: f.write(x.replace(old, new))
     print(open(ini, encoding="utf8").read()); print(subprocess.run([os.path.join(folder, "litecoind" + EXE), "-version"], capture_output=True, text=True).stdout.splitlines()[0], "|", sys.version, "|", sys.platform)
 
 def unit():
@@ -55,6 +69,13 @@ def unit():
     with cf.ThreadPoolExecutor(4) as ex: bad = [r for r in ex.map(one, groups) if r[1] != "ok"]
     for g, r, t in bad: say(f"{g}: {r}\n{t}\n")
     say(f"RESULT unit: {len(groups) - len(bad)} groups passed, {len(bad)} not: {', '.join(r[0] for r in bad)}"); return bad
+
+def proofs(times):
+    exe = os.path.join(folder, "test", "test_litecoin" + EXE); hangs = 0
+    for i in range(times):
+        try: p = subprocess.run([exe, "--run_test=TestRangeProofs/RangeProofsInParallel", "--log_level=error"], capture_output=True, text=True, errors="replace", timeout=60); assert p.returncode == 0, p.stdout + p.stderr
+        except subprocess.TimeoutExpired: hangs += 1; say("run", i + 1, "hangs")
+    say(f"RESULT proofs: hangs in {hangs} of {times} runs"); return hangs
 
 def functional(n, m):
     sys.path.insert(0, os.path.join("test", "functional")); import test_runner
@@ -107,7 +128,7 @@ def freeze(secs=60, k=6):
         say(f"started again: {same} of {k} wallets have the same balance after a full rescan"); return True
     finally: end.set(); n.p and n.stop(); shutil.rmtree(n.dir, ignore_errors=True)
 
-def small_disk(mb=30):
+def small_disk(mb=int(os.environ.get("DISK_MB", 30))):
     d = tempfile.mkdtemp(prefix="disk-")
     if WIN:
         v, s = os.path.join(d, "small.vhd"), os.path.join(d, "script.txt"); assert not os.path.exists("S:\\")
@@ -130,6 +151,9 @@ def fill(disk, kb):
         if shutil.disk_usage(disk).free >= kb * 1024: break
         time.sleep(.2)
     return shutil.disk_usage(disk).free // 1024
+def empty(disk):
+    for i in range(4):
+        if os.path.exists(os.path.join(disk, f"filler{i}")): os.remove(os.path.join(disk, f"filler{i}"))
 def keys(file):
     d = sqlite3.connect(f"file:{file.replace(os.sep, '/')}?mode=ro", uri=True)
     try: rows = [bytes(x[0]) for x in d.execute("select key from main")]
@@ -148,8 +172,7 @@ def fulldisk(sizes):
             try: says = "it worked" if n("encryptwallet", "new", w="r") else "?"
             except Err as e: says = str(e)[:70]
             time.sleep(.3); dead = n.p.poll(); n.stop()
-            for i in range(4):
-                if os.path.exists(os.path.join(disk, f"filler{i}")): os.remove(os.path.join(disk, f"filler{i}"))
+            empty(disk)
             try: a, b, m = keys(file); gone = b if b and not m else 0; inside = f"{a} readable keys, {b} encrypted keys, {m} master key"
             except sqlite3.Error as e: gone, inside = 0, f"can't be read: {e}"
             n.start(); opens = "opens"
@@ -164,8 +187,37 @@ def fulldisk(sizes):
         say(f"RESULT fulldisk: {lost} of {len(sizes)} wallets lost keys or can't be used anymore"); return lost
     finally: n.p and n.stop(); shutil.rmtree(n.dir, ignore_errors=True); clean()
 
+def arrive(numbers):
+    disk, clean = small_disk(); b = Node(PORT + 1, "-listen=1", "-listenonion=0", f"-bind=127.0.0.1:{PORT + 2}"); a = None; wrong = 0
+    def same():
+        try: a("addnode", f"127.0.0.1:{PORT + 2}", "onetry")
+        except Err: pass
+        for _ in range(300):
+            if a.p.poll() is not None: return False
+            try:
+                if a("getblockcount") == b("getblockcount"): a("syncwithvalidationinterfacequeue"); time.sleep(.5); return a.p.poll() is None
+            except (Err, OSError): pass
+            time.sleep(.1)
+        raise Err("not the same blocks")
+    try:
+        b.start(); b("createwallet", "w"); m = b("getnewaddress"); b("generatetoaddress", 431, m); b("sendtoaddress", b("getnewaddress", "", "mweb"), 300); b("generatetoaddress", 2, m); say(f"small disk: {shutil.disk_usage(disk).total // 1024} KB")
+        for before in numbers:
+            wallets = os.path.join(disk, f"w{before}"); os.mkdir(wallets); a = Node(PORT, "-keypool=5", "-walletdir=" + wallets); a.start(); a("createwallet", "r"); same(); x = a("getnewaddress", "", "mweb")
+            for _ in range(before): b("sendtoaddress", x, 0.3); b("generatetoaddress", 1, m)
+            same(); x = a("getnewaddress", "", "mweb"); a("setnetworkactive", False); time.sleep(.5)
+            for _ in range(10): b("sendtoaddress", x, 0.1); b("generatetoaddress", 1, m)
+            free = fill(disk, 0); a("setnetworkactive", True); ran = same(); empty(disk); b("generatetoaddress", 1, m); ran = ran and same(); a.stop()
+            a.start(); a("loadwallet", "r"); same(); k = a("getbalance", w="r"); a("rescanblockchain", w="r"); z = a("getbalance", w="r"); a.stop(); shutil.rmtree(wallets); shutil.rmtree(a.dir, ignore_errors=True); ok = k == z == round(before * .3 + 1, 8); wrong += not ok
+            say(f"{before:3} payments before, {free} KB free | {'kept running' if ran else 'stopped'} | after a new start: {k}, after a rescan: {z} | {'fine' if ok else 'WRONG'}")
+        say(f"RESULT arrive: {wrong} of {len(numbers)} wallets are missing payments"); return wrong
+    finally:
+        for n in (a, b): n and n.p and n.stop(); n and shutil.rmtree(n.dir, ignore_errors=True)
+        clean()
+
 if part == "prepare": sys.exit(prepare())
 if part == "unit": sys.exit(bool(unit()))
 if part.startswith("functional"): sys.exit(functional(*map(int, part.split()[1].split("/"))))
 if part == "freeze": r = [freeze() for _ in range(int(os.environ.get("TIMES", 6)))]; say(f"RESULT freeze: frozen in {sum(r)} of {len(r)} runs"); sys.exit(any(r))
-if part == "fulldisk": sys.exit(bool(fulldisk([int(x) for x in os.environ.get("SIZES", "0 0 0 4 4 8 8 12 16 16 24 32 48 64 96 128 256").split()])))
+if part == "fulldisk": sys.exit(bool(fulldisk([int(x) for x in os.environ.get("SIZES", "0 1 2 3 4 5 6 7 8 9 10 11 12 14 16 24 64 " * 3).split()])))
+if part == "arrive": sys.exit(bool(arrive([int(x) for x in os.environ.get("NUMBERS", "1 3 5 7 8 9 10 11 12 13 14 15 16 18 20 22").split()])))
+if part == "proofs": sys.exit(bool(proofs(int(os.environ.get("TIMES", 200)))))
