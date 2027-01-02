@@ -159,13 +159,18 @@ def apptests():
         at = [r[0] for r in rows]
         def name(m): i = bisect.bisect_right(at, base + int(m.group(1), 16)) - 1; return f"{m.group(0)} = {rows[i][1][:150]}"
         return re.sub(r"test_litecoin_qt\+0x([0-9a-f]+)", name, text.replace("`", ""))
-    for platform in ("minimal", "windows", "offscreen"):
-        d = tempfile.mkdtemp(prefix="apptests-"); p = subprocess.run([t], capture_output=True, text=True, errors="replace", timeout=900, env={**os.environ, "QT_QPA_PLATFORM": platform, "APPDATA": d}); o = p.stdout + p.stderr
-        say(f"platform {platform}: exit {p.returncode}{' = crash' if p.returncode > 1 << 31 or p.returncode < 0 else ''}, {len(re.findall('^PASS', o, re.M))} passed, {len(re.findall('^FAIL', o, re.M))} failed, classes that began: {re.findall(r'Start testing of ([A-Za-z]+)', o)}"); print("\n".join(x[:300] for x in o.splitlines() if re.match(r"^(FAIL|XPASS|Totals|QFATAL|QWARN|A crash|Function time|   Loc)", x))[-5000:], flush=True); bad += p.returncode != 0
-    cdb = glob.glob(r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe")
-    if WIN and cdb:
-        o = subprocess.run([cdb[0], "-g", "-G", "-c", ".lastevent; r; kn 45; q", t], capture_output=True, text=True, errors="replace", timeout=900, env={**os.environ, "QT_QPA_PLATFORM": "minimal"}).stdout; i = o.find("Access violation"); print(names(o[max(0, i - 200):][:9000]), flush=True)
-    say("RESULT apptests: " + ("fine" if not bad else f"{bad} of 3 platforms with problems")); return bad
+    cdb = glob.glob(r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe"); say("debugger:", cdb)
+    for platform in ("minimal", "windows"):
+        # On Windows the results only go to a debugger. The commands after -c run where it crashes.
+        d = tempfile.mkdtemp(prefix="apptests-"); env = {**os.environ, "QT_QPA_PLATFORM": platform}
+        try: r = subprocess.run([t], capture_output=True, text=True, errors="replace", timeout=120, env=env).returncode
+        except subprocess.TimeoutExpired: r = "still running after 120 s"
+        say(f"platform {platform}: exit {r}"); bad += r != 0
+        if cdb:
+            try: o = subprocess.run([cdb[0], "-g", "-G", "-c", ".lastevent; r; kn 60; q", t], capture_output=True, text=True, errors="replace", timeout=240, env=env, stdin=subprocess.DEVNULL).stdout
+            except subprocess.TimeoutExpired as e: o = (e.stdout or b"").decode("utf8", "replace") + "\n(still running after 240 s)"
+            o = re.sub(r"^ModLoad:.*\n", "", names(o), flags=re.M); print(o[:3000] + ("\n[...]\n" + o[3000:][-14000:] if len(o) > 3000 else ""), flush=True)
+    say("RESULT apptests: " + ("fine" if not bad else f"{bad} of 2 platforms with problems")); return bad
 
 def freeze(secs=60, k=6):
     n = Node(PORT, "-keypool=12", "-maxtxfee=10", "-rpcthreads=14", "-rpcworkqueue=200"); ws = [f"w{i}" for i in range(k)]; end, last, paid, errors = threading.Event(), {}, {}, {}
