@@ -97,7 +97,7 @@ def repairs():
     for f in names: shutil.copy(os.path.join(d, f), os.path.join("test", "functional", f))
     return subprocess.run([sys.executable, os.path.join("test", "functional", "test_runner.py"), "--jobs=4", "--timeout-factor=8", "--quiet", "--combinedlogslen=400", "--tmpdirprefix=" + tempfile.gettempdir(), *names], env=env).returncode
 
-OLD = {"0.15.1": "eae66242ef66ee22f403ade0c2795ff74f6654bf3fc546e99bde2e6e4c9e148f", "0.16.3": "1958608b52056d0489451cdba4f631b3010419ea85edc9271a9efe4341870b4d", "0.17.1": "8060e9bface9bbdc22c74a2687b211c8b4e32fe03c0e6c537c12de0ff6f0813b",
+OLD = {"0.14.2": "c47b196a45f64dbfc9d13b66b50d4da82a263d95b36577e64b31c37590f718b2", "0.15.1": "eae66242ef66ee22f403ade0c2795ff74f6654bf3fc546e99bde2e6e4c9e148f", "0.16.3": "1958608b52056d0489451cdba4f631b3010419ea85edc9271a9efe4341870b4d", "0.17.1": "8060e9bface9bbdc22c74a2687b211c8b4e32fe03c0e6c537c12de0ff6f0813b",
        "0.18.1": "9ff1f552f8ed3f058a56332defa7c61cfb345848428d7b419182096eca2ac99a", "0.21.2.2": "df4e4a2d3de2c4990274e9a8cd51adfe95b748014a60188877d5342929e462f3", "0.21.5.8": "78593091ef3545a2f06335d5f9ac5137a59e258d17e978951db693083b294109"}
 def old():
     import hashlib, zipfile
@@ -129,7 +129,7 @@ def old():
             with open(f, "w", encoding="utf8", newline="\n") as x: x.write(t.replace(a, b))
     subprocess.run([sys.executable, os.path.join("test", "functional", "create_cache.py"), "--tmpdir=" + os.path.join(tempfile.gettempdir(), "cache"), "--portseed=49", "--timeout-factor=8"], check=True, capture_output=True)
     sys.path.insert(0, os.path.join("test", "functional")); import test_runner
-    names = ("mweb_wallet_upgrade.py", "mweb_node_compatibility.py", "feature_backwards_compatibility.py", "feature_txindex_compatibility.py", "mempool_compatibility.py", "wallet_inactive_hdchains.py", "wallet_upgradewallet.py"); todo = [x for x in test_runner.ALL_SCRIPTS if x.split()[0] in names]
+    names = ("feature_unsupported_utxo_db.py", "mweb_wallet_upgrade.py", "mweb_node_compatibility.py", "feature_backwards_compatibility.py", "feature_txindex_compatibility.py", "mempool_compatibility.py", "wallet_inactive_hdchains.py", "wallet_upgradewallet.py"); todo = [x for x in test_runner.ALL_SCRIPTS if x.split()[0] in names]
     def one(i):  # not with test_runner.py, because its folder name has letters that the oldest versions can't handle on Windows
         x = todo[i].split(); d = os.path.join(tempfile.gettempdir(), f"old{i}"); p = subprocess.run([sys.executable, os.path.join("test", "functional", x[0]), *x[1:], "--tmpdir=" + d, f"--portseed={50 + i}", "--timeout-factor=8", "--nocleanup"], env={**os.environ, "PREVIOUS_RELEASES_DIR": top}, capture_output=True, text=True, errors="replace")
         r = {0: "passed", 77: "skipped"}.get(p.returncode, "FAILED"); say(f"{todo[i]}: {r}", "" if r == "passed" else "\n" + (p.stdout + p.stderr)[-6000:]); return r == "FAILED"
