@@ -8,6 +8,7 @@ old             the functional tests that need old versions, with the official W
 app             the tests of the app, and a normal start of the app with a wallet
 freeze          six wallets in one Litecoin send MWEB payments at the same time. Does it stop answering?
 fulldisk        a wallet gets a passphrase while its disk has only a few KB left. Are all private keys still there?
+oldtype         the disk gets full while a wallet of the old type (Berkeley DB) makes new addresses. Is the wallet still fine after a stop, after unloading it, and is a backup complete?
 arrive          ten blocks with an MWEB payment each arrive while the disk of the wallet is full. Does the wallet know them all later?"""
 import base64, concurrent.futures as cf, http.client, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time
 WIN, EXE = os.name == "nt", ".exe" if os.name == "nt" else ""
@@ -109,10 +110,24 @@ def old():
                     for o in (f, f[:-4]):  # the tests leave out .exe
                         with open(os.path.join(b, o), "wb") as w: w.write(x)
         say(v, "has the official checksum:", subprocess.run([os.path.join(b, "litecoind.exe"), "-version"], capture_output=True, text=True).stdout.splitlines()[0])
+    for name, a, b in (
+            # Windows can't rename a file to a name that's already taken.
+            ("mempool_compatibility.py", "os.rename(", "os.replace("),
+            # Berkeley DB uses bigger pages on Windows.
+            (os.path.join("test_framework", "bdb.py"), "PAGESIZE = 4096\n", "PAGESIZE = 8192\n"),
+            # 0.17.1 keeps a file of the wallet open until it's stopped.
+            ("feature_backwards_compatibility.py", '            shutil.rmtree(os.path.join(node_v17_wallets_dir, "u1_v17"))\n', '            self.stop_node(node_v17.index)\n            shutil.rmtree(os.path.join(node_v17_wallets_dir, "u1_v17"))\n            self.start_node(node_v17.index)\n'),
+            # The same file, but once with / and once with \\.
+            ("feature_backwards_compatibility.py", '.format(os.path.join(node_master_wallets_dir, "u1_v16"))', '.format(os.path.normpath(os.path.join(node_master_wallets_dir, "u1_v16")))')):
+        f = os.path.join("test", "functional", name)
+        with open(f, encoding="utf8") as x: t = x.read()
+        if WIN or "normpath" in b:
+            with open(f, "w", encoding="utf8", newline="\n") as x: x.write(t.replace(a, b))
+    subprocess.run([sys.executable, os.path.join("test", "functional", "create_cache.py"), "--tmpdir=" + os.path.join(tempfile.gettempdir(), "cache"), "--portseed=49", "--timeout-factor=8"], check=True, capture_output=True)
     sys.path.insert(0, os.path.join("test", "functional")); import test_runner
     names = ("mweb_wallet_upgrade.py", "mweb_node_compatibility.py", "feature_backwards_compatibility.py", "feature_txindex_compatibility.py", "mempool_compatibility.py", "wallet_inactive_hdchains.py", "wallet_upgradewallet.py"); todo = [x for x in test_runner.ALL_SCRIPTS if x.split()[0] in names]
     def one(i):  # not with test_runner.py, because its folder name has letters that the oldest versions can't handle on Windows
-        x = todo[i].split(); d = os.path.join(tempfile.gettempdir(), f"old{i}"); p = subprocess.run([sys.executable, os.path.join("test", "functional", x[0]), *x[1:], "--tmpdir=" + d, f"--portseed={50 + i}", "--timeout-factor=8"], env={**os.environ, "PREVIOUS_RELEASES_DIR": top}, capture_output=True, text=True, errors="replace")
+        x = todo[i].split(); d = os.path.join(tempfile.gettempdir(), f"old{i}"); p = subprocess.run([sys.executable, os.path.join("test", "functional", x[0]), *x[1:], "--tmpdir=" + d, f"--portseed={50 + i}", "--timeout-factor=8", "--nocleanup"], env={**os.environ, "PREVIOUS_RELEASES_DIR": top}, capture_output=True, text=True, errors="replace")
         r = {0: "passed", 77: "skipped"}.get(p.returncode, "FAILED"); say(f"{todo[i]}: {r}", "" if r == "passed" else "\n" + (p.stdout + p.stderr)[-6000:]); return r == "FAILED"
     with cf.ThreadPoolExecutor(3) as ex: bad = sum(ex.map(one, range(len(todo))))
     say(f"RESULT old: {bad} of {len(todo)} failed"); return bad
@@ -236,6 +251,43 @@ def fulldisk(sizes):
         say(f"RESULT fulldisk: {lost} of {len(sizes)} wallets lost keys or can't be used anymore"); return lost
     finally: n.p and n.stop(); shutil.rmtree(n.dir, ignore_errors=True); clean()
 
+def oldtype(sizes, many=60):
+    disk, clean = small_disk(); wallets = os.path.join(disk, "w"); os.mkdir(wallets); say(f"small disk: {shutil.disk_usage(disk).total // 1024} KB"); wrong = {}; n = Node(PORT, "-keypool=5", "-persistmempool=0", "-deprecatedrpc=create_bdb", "-walletdir=" + wallets); keep, other = os.path.join(n.dir, "keep"), os.path.join(n.dir, "backup.dat")
+    def load():
+        try: n("loadwallet", "r"); return "loads"
+        except Err as e: return "loads" if "already loaded" in str(e) else f"DOESN'T LOAD: {str(e).replace(wallets, '')[:90]}"
+    try:
+        n.start(); n("createwallet", "r", False, False, "", False, False); assert n("getwalletinfo", w="r")["format"] == "bdb"; first = {a: n("dumpprivkey", a, w="r") for a in (n("getnewaddress", w="r") for _ in range(10))}; n.stop(); shutil.copytree(os.path.join(wallets, "r"), keep)
+        for way in ("stop", "unload", "backup"):
+            for kb in sizes:
+                shutil.rmtree(os.path.join(wallets, "r")); shutil.copytree(keep, os.path.join(wallets, "r")); n.start(); load(); free, new, says = fill(disk, kb), [], ""
+                for _ in range(many):
+                    try: new.append(n("getnewaddress", w="r"))
+                    except Err as e: says = f", then: {str(e)[:60]}"; break
+                if way == "unload":
+                    try: n("unloadwallet", "r")
+                    except Err as e: says += f", unloadwallet: {str(e)[:60]}"
+                    empty(disk)
+                else:
+                    if way == "backup":
+                        try: n("backupwallet", other, w="r"); says += ", backupwallet says it worked"
+                        except Err as e: says += f", backupwallet: {str(e)[:60]}"
+                    x = n.stop(); says += "" if x == 0 else f", Litecoin ended: {x}"; empty(disk)
+                    if way == "backup" and "says it worked" in says: shutil.rmtree(os.path.join(wallets, "r")); os.mkdir(os.path.join(wallets, "r")); shutil.copy(other, os.path.join(wallets, "r", "wallet.dat"))
+                    n.start()
+                opens = load(); right = there = 0
+                if opens == "loads":
+                    for a, k in first.items():
+                        try: right += n("dumpprivkey", a, w="r") == k
+                        except Err: pass
+                    for a in new:
+                        try: there += n("getaddressinfo", a, w="r")["ismine"]
+                        except Err: pass
+                n.stop(); os.path.exists(other) and os.remove(other); bad = opens != "loads" or right < 10 or there < len(new); wrong[way] = wrong.get(way, 0) + bad
+                say(f"{way}, {free:3} KB free, {len(new)} new addresses{says} | {opens}, old private keys {right} of 10, new addresses {there} of {len(new)}{' <-- WRONG' if bad else ''}")
+        say("RESULT oldtype: " + ", ".join(f"{w}: {b} of {len(sizes)} wrong" for w, b in wrong.items())); return sum(wrong.values())
+    finally: n.p and n.stop(); shutil.rmtree(n.dir, ignore_errors=True); clean()
+
 def arrive(numbers):
     disk, clean = small_disk(); b = Node(PORT + 1, "-listen=1", "-listenonion=0", f"-bind=127.0.0.1:{PORT + 2}"); a = None; wrong = 0
     def same():
@@ -269,5 +321,6 @@ if part.startswith("functional"): sys.exit(functional(*map(int, part.split()[1].
 if part == "freeze": r = [freeze() for _ in range(int(os.environ.get("TIMES", 6)))]; say(f"RESULT freeze: frozen in {sum(r)} of {len(r)} runs"); sys.exit(any(r))
 if part == "fulldisk": sys.exit(bool(fulldisk([int(x) for x in os.environ.get("SIZES", "0 1 2 3 4 5 6 7 8 9 10 11 12 14 16 24 64 " * 3).split()])))
 if part == "arrive": sys.exit(bool(arrive([int(x) for x in os.environ.get("NUMBERS", "1 3 5 7 8 9 10 11 12 13 14 15 16 18 20 22").split()])))
+if part == "oldtype": sys.exit(bool(oldtype([int(x) for x in os.environ.get("SIZES", "0 4 8 16 32 64 128 256 0 4 8 16").split()])))
 if part == "proofs": sys.exit(bool(proofs(int(os.environ.get("TIMES", 200)))))
 if part in ("repairs", "old", "app"): sys.exit(bool(globals()[part]()))
