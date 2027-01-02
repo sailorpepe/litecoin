@@ -3,6 +3,9 @@ prepare         puts the folders of this computer into test/config.ini, and what
 proofs          the unit test for the freeze, many times in a row
 unit            every group of unit tests in a process of its own, so one that hangs or crashes doesn't hide the others
 functional N/M  part N of M of the functional tests
+repairs         four functional tests with small repairs (the files in the folder tests), and warnings count as failures again
+old             the functional tests that need old versions, with the official Windows programs from download.litecoin.org
+app             the tests of the app, and a normal start of the app with a wallet
 freeze          six wallets in one Litecoin send MWEB payments at the same time. Does it stop answering?
 fulldisk        a wallet gets a passphrase while its disk has only a few KB left. Are all private keys still there?
 arrive          ten blocks with an MWEB payment each arrive while the disk of the wallet is full. Does the wallet know them all later?"""
@@ -14,9 +17,9 @@ def say(*a): print(f"{time.time() - T0:7.1f}", *a, flush=True)
 
 class Err(Exception): pass
 class Node:
-    def __init__(s, port, *args): s.dir, s.port, s.args, s.p = tempfile.mkdtemp(prefix="check-"), port, args, None
+    def __init__(s, port, *args, exe="litecoind"): s.dir, s.port, s.args, s.p, s.exe = tempfile.mkdtemp(prefix="check-"), port, args, None, exe
     def start(s):
-        s.p = subprocess.Popen([os.path.join(folder, "litecoind" + EXE), "-regtest", "-datadir=" + s.dir, f"-rpcport={s.port}", "-server", "-listen=0", "-connect=0", "-dns=0", "-dnsseed=0", "-discover=0", "-fallbackfee=0.0002", "-printtoconsole=0", *s.args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        s.p = subprocess.Popen([os.path.join(folder, s.exe + EXE), "-regtest", "-datadir=" + s.dir, f"-rpcport={s.port}", "-server", "-listen=0", "-connect=0", "-dns=0", "-dnsseed=0", "-discover=0", "-fallbackfee=0.0002", "-printtoconsole=0", *s.args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(600):
             time.sleep(.1)
             if s.p.poll() is not None: raise Err(f"Litecoin ended at the start: {s.p.returncode}")
@@ -53,8 +56,10 @@ def prepare():
             ("mweb_pegout_all.py", "from sys import setdlopenflags\n", ""),
             # The same folder, but once with / and once with \\.
             ("wallet_migration.py", 'assert_equal(os.path.dirname(info["backup_path"]), wallet_path)', 'assert_equal(os.path.normpath(os.path.dirname(info["backup_path"])), wallet_path)'),
-            # With programs that were built on Linux, Windows has no error there. Bitcoin Core also skips it (bitcoin/bitcoin PR 31410).
-            ("wallet_multiwallet.py", "assert_debug_log(expected_msgs=['Error scanning'])", "assert_debug_log(expected_msgs=[])")):
+            # Windows programs that were built on Linux handle symlinks differently. Bitcoin Core skips these checks on Windows too.
+            ("wallet_multiwallet.py", "assert_debug_log(expected_msgs=['Error scanning'])", "assert_debug_log(expected_msgs=[])"),
+            ("wallet_multiwallet.py", "        os.symlink('..', wallet_dir('recursive_dir_symlink'))\n", ""),
+            ("wallet_multiwallet.py", "        os.mkdir(wallet_dir('self_walletdat_symlink'))\n        os.symlink('wallet.dat', wallet_dir('self_walletdat_symlink/wallet.dat'))\n", "")):
         file = os.path.join("test", "functional", name); x = open(file, encoding="utf8").read(); assert x.count(old) == 1, name
         with open(file, "w", encoding="utf8", newline="\n") as f: f.write(x.replace(old, new))
     print(open(ini, encoding="utf8").read()); print(subprocess.run([os.path.join(folder, "litecoind" + EXE), "-version"], capture_output=True, text=True).stdout.splitlines()[0], "|", sys.version, "|", sys.platform)
@@ -81,6 +86,48 @@ def functional(n, m):
     sys.path.insert(0, os.path.join("test", "functional")); import test_runner
     names = sorted({s.split()[0] for s in test_runner.BASE_SCRIPTS}); mine = names[n - 1::m]; say(f"{len(mine)} of {len(names)} test files")
     return subprocess.run([sys.executable, os.path.join("test", "functional", "test_runner.py"), "--jobs=4", "--timeout-factor=8", "--quiet", "--combinedlogslen=400", "--tmpdirprefix=" + tempfile.gettempdir(), *mine]).returncode
+
+def repairs():
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests"); names = sorted(os.listdir(d)); env = {k: v for k, v in os.environ.items() if k != "PYTHONWARNINGS"}
+    for f in names: shutil.copy(os.path.join(d, f), os.path.join("test", "functional", f))
+    return subprocess.run([sys.executable, os.path.join("test", "functional", "test_runner.py"), "--jobs=4", "--timeout-factor=8", "--quiet", "--combinedlogslen=400", "--tmpdirprefix=" + tempfile.gettempdir(), *names], env=env).returncode
+
+OLD = {"0.15.1": "eae66242ef66ee22f403ade0c2795ff74f6654bf3fc546e99bde2e6e4c9e148f", "0.16.3": "1958608b52056d0489451cdba4f631b3010419ea85edc9271a9efe4341870b4d", "0.17.1": "8060e9bface9bbdc22c74a2687b211c8b4e32fe03c0e6c537c12de0ff6f0813b",
+       "0.18.1": "9ff1f552f8ed3f058a56332defa7c61cfb345848428d7b419182096eca2ac99a", "0.21.2.2": "df4e4a2d3de2c4990274e9a8cd51adfe95b748014a60188877d5342929e462f3", "0.21.5.8": "78593091ef3545a2f06335d5f9ac5137a59e258d17e978951db693083b294109"}
+def old():
+    import hashlib, io, urllib.request, zipfile
+    top = os.path.abspath("releases")
+    for v, h in OLD.items():
+        data = urllib.request.urlopen(f"https://download.litecoin.org/litecoin-{v}/win/litecoin-{v}-win64.zip", timeout=300).read(); assert hashlib.sha256(data).hexdigest() == h, v; b = os.path.join(top, "v" + v, "bin"); os.makedirs(b)
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            for n in z.namelist():
+                f = n.split("/")[-1]
+                if "/bin/" in n and f.endswith(".exe") and "test" not in f:
+                    x = z.read(n)
+                    for o in (f, f[:-4]):  # the tests leave out .exe
+                        with open(os.path.join(b, o), "wb") as w: w.write(x)
+        say(v, "has the official checksum:", subprocess.run([os.path.join(b, "litecoind.exe"), "-version"], capture_output=True, text=True).stdout.splitlines()[0])
+    sys.path.insert(0, os.path.join("test", "functional")); import test_runner
+    names = ("mweb_wallet_upgrade.py", "mweb_node_compatibility.py", "feature_backwards_compatibility.py", "feature_txindex_compatibility.py", "mempool_compatibility.py", "wallet_inactive_hdchains.py", "wallet_upgradewallet.py"); todo = [x for x in test_runner.ALL_SCRIPTS if x.split()[0] in names]
+    def one(i):  # not with test_runner.py, because its folder name has letters that the oldest versions can't handle on Windows
+        x = todo[i].split(); d = os.path.join(tempfile.gettempdir(), f"old{i}"); p = subprocess.run([sys.executable, os.path.join("test", "functional", x[0]), *x[1:], "--tmpdir=" + d, f"--portseed={50 + i}", "--timeout-factor=8"], env={**os.environ, "PREVIOUS_RELEASES_DIR": top}, capture_output=True, text=True, errors="replace")
+        r = {0: "passed", 77: "skipped"}.get(p.returncode, "FAILED"); say(f"{todo[i]}: {r}", "" if r == "passed" else "\n" + (p.stdout + p.stderr)[-6000:]); return r == "FAILED"
+    with cf.ThreadPoolExecutor(3) as ex: bad = sum(ex.map(one, range(len(todo))))
+    say(f"RESULT old: {bad} of {len(todo)} failed"); return bad
+
+def app():
+    bad = 0; t = os.path.join(folder, "qt", "test", "test_litecoin-qt" + EXE)
+    if os.path.exists(t):
+        p = subprocess.run([t], capture_output=True, text=True, errors="replace", timeout=1500); o = p.stdout + p.stderr; bad += p.returncode != 0
+        say("tests of the app:", "passed" if p.returncode == 0 else f"FAILED ({p.returncode})"); print("\n".join(x for x in o.splitlines() if re.match(r"^(FAIL|XPASS|Totals|\\*+ Start)", x)), flush=True); p.returncode and print(o[-5000:])
+    else: say("the tests of the app can't be built for Windows")
+    n = Node(PORT, "-keypool=5", "-splash=0", "-choosedatadir=0", "-maxtxfee=10", exe=os.path.join("qt", "litecoin-qt"))
+    try:
+        n.start(); n("createwallet", "w"); m = n("getnewaddress"); n("generatetoaddress", 431, m); n("sendtoaddress", n("getnewaddress", "", "mweb"), 5); n("generatetoaddress", 2, m); n("encryptwallet", "pass"); time.sleep(5); a = n("getbalance")
+        title = subprocess.run(["powershell", "-NoProfile", "-Command", f"(Get-Process -Id {n.p.pid}).MainWindowTitle + ' | responding: ' + (Get-Process -Id {n.p.pid}).Responding"], capture_output=True, text=True).stdout.strip() if WIN else ""; e = n.stop(); say("the app:", title, "| balance", a, "| closed:", e)
+        n.start(); n("loadwallet", "w") if "w" not in n("listwallets") else None; b = n("getbalance"); e = n.stop(); say("the app again: balance", b, "| closed:", e); bad += a != b or e != 0
+    finally: n.p and n.stop(); shutil.rmtree(n.dir, ignore_errors=True)
+    say("RESULT app:", "fine" if not bad else "PROBLEMS"); return bad
 
 def freeze(secs=60, k=6):
     n = Node(PORT, "-keypool=12", "-maxtxfee=10", "-rpcthreads=14", "-rpcworkqueue=200"); ws = [f"w{i}" for i in range(k)]; end, last, paid, errors = threading.Event(), {}, {}, {}
@@ -221,3 +268,4 @@ if part == "freeze": r = [freeze() for _ in range(int(os.environ.get("TIMES", 6)
 if part == "fulldisk": sys.exit(bool(fulldisk([int(x) for x in os.environ.get("SIZES", "0 1 2 3 4 5 6 7 8 9 10 11 12 14 16 24 64 " * 3).split()])))
 if part == "arrive": sys.exit(bool(arrive([int(x) for x in os.environ.get("NUMBERS", "1 3 5 7 8 9 10 11 12 13 14 15 16 18 20 22").split()])))
 if part == "proofs": sys.exit(bool(proofs(int(os.environ.get("TIMES", 200)))))
+if part in ("repairs", "old", "app"): sys.exit(bool(globals()[part]()))

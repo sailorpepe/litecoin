@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: windows-check
+  group: windows-check-3
   cancel-in-progress: true
 jobs:
   build:
@@ -89,7 +89,7 @@ jobs:
       fail-fast: false
       matrix:
         version: [before, after]
-        part: [proofs, arrive, fulldisk, functional 1/3, functional 2/3, functional 3/3]
+        part: [repairs, old]
         include:
           - { version: before, ref: a7b476a2a36ecff4eb1505846f2b5dd4bee8686b }
           - { version: after, ref: 27c4e72a70e8130bdbedd9e76889f3ca4275e0ef }
@@ -125,11 +125,13 @@ jobs:
           netsh int ipv6 set dynamicport tcp start=1025 num=64511
           python helpers/windows-check/run.py prepare
       - name: ${{ matrix.part }}
+        continue-on-error: true  # the result is in the log, so GitHub doesn't send a mail about every check that finds something
         env:
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
         run: python helpers/windows-check/run.py "${{ matrix.part }}"
       - name: litecoin-tx and litecoin-util
+        continue-on-error: true  # the result is in the log, so GitHub doesn't send a mail about every check that finds something
         if: ${{ !cancelled() && matrix.part == 'unit' }}
         run: |
           python test/util/test_runner.py

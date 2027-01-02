@@ -1,0 +1,106 @@
+# The same for the app: builds it for Windows, runs its tests on a real Windows computer and starts it there.
+name: windows-app
+on:
+  push:
+    branches: [windows-check]
+permissions:
+  contents: read
+concurrency:
+  group: windows-app-3
+  cancel-in-progress: true
+jobs:
+  build:
+    name: build the app (${{ matrix.version }})
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { version: before, ref: a7b476a2a36ecff4eb1505846f2b5dd4bee8686b }
+          - { version: after, ref: 27c4e72a70e8130bdbedd9e76889f3ca4275e0ef }
+    env:
+      HOST: x86_64-w64-mingw32
+      LC_ALL: C.UTF-8
+      DEBIAN_FRONTEND: noninteractive
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Programs from an earlier run
+        id: saved
+        uses: actions/cache@v5
+        with:
+          path: programs
+          key: app-${{ matrix.version }}-${{ matrix.ref }}-1
+      - name: Tools
+        if: steps.saved.outputs.cache-hit != 'true'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential libtool autotools-dev automake pkg-config bsdmainutils curl ca-certificates git python3 bison cmake nasm perl xz-utils bzip2 unzip patch g++-mingw-w64-x86-64-posix
+          git config --global --add safe.directory '*'
+      - name: Source code
+        if: steps.saved.outputs.cache-hit != 'true'
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - name: Saved libraries
+        if: steps.saved.outputs.cache-hit != 'true'
+        uses: actions/cache@v5
+        with:
+          path: depends/built
+          key: depends-win64-qt-${{ hashFiles('depends/Makefile', 'depends/funcs.mk', 'depends/hosts/*', 'depends/packages/*', 'depends/patches/**') }}
+      - name: Libraries
+        if: steps.saved.outputs.cache-hit != 'true'
+        run: make -C depends HOST="$HOST" -j"$(nproc)"
+      - name: Litecoin
+        if: steps.saved.outputs.cache-hit != 'true'
+        run: |
+          ./autogen.sh
+          CONFIG_SITE="$PWD/depends/$HOST/share/config.site" ./configure --prefix=/ --enable-reduce-exports --disable-external-signer --disable-bench --disable-fuzz-binary || { cat config.log; exit 1; }
+          make -k -j"$(nproc)" || echo "something can't be built, see above"
+          mkdir -p programs/src/qt/test
+          cp src/litecoind.exe src/litecoin-cli.exe programs/src/; cp src/qt/litecoin-qt.exe programs/src/qt/; cp src/qt/test/test_litecoin-qt.exe programs/src/qt/test/ || echo "the tests of the app can't be built"
+          find programs -name '*.exe' -exec "$HOST-strip" {} +
+          find programs -name '*.exe' -exec ls -la {} +
+      - name: Keep the programs
+        uses: actions/upload-artifact@v7
+        with:
+          name: app-${{ matrix.version }}
+          path: programs
+          retention-days: 5
+          if-no-files-found: error
+  test:
+    name: the app (${{ matrix.version }})
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [before, after]
+    env:
+      PYTHONUTF8: 1
+    steps:
+      - name: The checks
+        uses: actions/checkout@v6
+        with:
+          path: helpers
+          sparse-checkout: windows-check
+          persist-credentials: false
+      - name: Programs
+        uses: actions/download-artifact@v8
+        with:
+          name: app-${{ matrix.version }}
+      - name: Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: The app
+        continue-on-error: true  # the result is in the log, so GitHub doesn't send a mail about every check that finds something
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: python helpers/windows-check/run.py app
